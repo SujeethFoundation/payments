@@ -56,8 +56,8 @@ Each environment needs:
 1. The course page's payment modal calls `POST /api/checkout` with `quoteOnly: true` to show price, coupon discount and total. The browser never sends an amount.
 2. **Pay** calls `POST /api/checkout` again. The service recalculates the total from Dataverse (`suj_price`, coupon `tsj_discountamount`) and either:
    - returns `{ status: "enrolled" }` when the total is $0 (the enrollment is created and the coupon redeemed), or
-   - creates a PayPal order with `ORDER_COMPLETE_ON_PAYMENT_APPROVAL` and returns `{ status: "redirect", approvalUrl }`.
-3. PayPal hosts login, funding and approval, captures the payment on approval, and sends `PAYMENT.CAPTURE.COMPLETED` to the webhook.
+   - creates a PayPal order and returns `{ status: "redirect", approvalUrl }`.
+3. PayPal hosts login, funding and approval. When the learner returns, the status endpoint sees the order is `APPROVED` and captures it; PayPal then sends `PAYMENT.CAPTURE.COMPLETED` to the webhook.
 4. The webhook verifies PayPal's signature, rechecks the captured amount, then creates (or reactivates) the Online Course Enrollment keyed on the PayPal order ID and adds one to the coupon's `suj_timesused`. A redelivered event changes nothing.
 
 Dev and Test charge exactly `$0.01` whenever money is owed. A $0 total is never charged.

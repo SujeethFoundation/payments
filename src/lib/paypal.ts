@@ -53,8 +53,9 @@ export class PayPalClient {
   }
 
   /**
-   * Creates an order PayPal captures as soon as the learner approves it, so the only
-   * thing that fulfils a purchase is the verified PAYMENT.CAPTURE.COMPLETED webhook.
+   * Creates an order for the learner to approve on PayPal. The service captures it itself
+   * once approved (see captureOrder), and the only thing that fulfils a purchase is the
+   * verified PAYMENT.CAPTURE.COMPLETED webhook.
    */
   async createOrder(input: {
     amount: string;
@@ -74,7 +75,6 @@ export class PayPalClient {
       },
       body: JSON.stringify({
         intent: "CAPTURE",
-        processing_instruction: "ORDER_COMPLETE_ON_PAYMENT_APPROVAL",
         purchase_units: [
           {
             reference_id: input.meta.courseId,
@@ -115,6 +115,28 @@ export class PayPalClient {
     };
     const unit = order.purchase_units?.[0];
     return { customId: unit?.custom_id, orderStatus: order.status, captureStatus: unit?.payments?.captures?.[0]?.status };
+  }
+
+  /** Captures an APPROVED order. Safe to repeat: PayPal-Request-Id makes retries idempotent. */
+  async captureOrder(orderId: string): Promise<{ captureStatus?: string }> {
+    const response = await this.fetcher(`${this.base}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${await this.accessToken()}`,
+        "Content-Type": "application/json",
+        "PayPal-Request-Id": `capture-${orderId}`,
+      },
+      body: "{}",
+    });
+    if (!response.ok) {
+      const body = (await response.json().catch(() => ({}))) as { details?: Array<{ issue?: string }> };
+      if (body.details?.some((d) => d.issue === "ORDER_ALREADY_CAPTURED")) return {};
+      throw new Error(`PayPal capture failed (${response.status}).`);
+    }
+    const result = (await response.json()) as {
+      purchase_units?: Array<{ payments?: { captures?: Array<{ status?: string }> } }>;
+    };
+    return { captureStatus: result.purchase_units?.[0]?.payments?.captures?.[0]?.status };
   }
 
   async getOrderCustomId(orderId: string): Promise<string | undefined> {

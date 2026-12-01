@@ -195,6 +195,17 @@ function statusServices(captureStatus: string | undefined, contact = CONTACT) {
   return { paypal: { getOrder: async () => ({ customId: `${COURSE}|${contact}|`, captureStatus }) } } as unknown as Services;
 }
 
+test("an approved order is captured when the learner returns", async () => {
+  let captured = 0;
+  const services = { paypal: {
+    getOrder: async () => ({ customId: `${COURSE}|${CONTACT}|`, orderStatus: "APPROVED", captureStatus: undefined }),
+    captureOrder: async () => { captured++; return { captureStatus: "COMPLETED" }; },
+  } } as unknown as Services;
+  const r = await handlePaymentStatus({ orderId: "ORDER-12345", contactId: CONTACT }, services);
+  assert.equal(captured, 1);
+  assert.deepEqual(r.body, { state: "completed" });
+});
+
 test("status: maps PayPal capture states for the order's own learner", async () => {
   const cases: Array<[string | undefined, string]> = [["COMPLETED", "completed"], ["PENDING", "pending"], ["DECLINED", "declined"], ["DENIED", "declined"], [undefined, "waiting"]];
   for (const [capture, state] of cases) {
