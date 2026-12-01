@@ -18,6 +18,15 @@ export function decodeOrderMetadata(value: string | undefined): OrderMetadata | 
   return { courseId, contactId, couponCode: coupon.join("|") };
 }
 
+const CAPTURE_DECLINED_ISSUES = new Set([
+  "INSTRUMENT_DECLINED",
+  "TRANSACTION_REFUSED",
+  "PAYER_CANNOT_PAY",
+  "PAYER_ACCOUNT_RESTRICTED",
+  "PAYER_ACCOUNT_LOCKED_OR_CLOSED",
+  "TRANSACTION_LIMIT_EXCEEDED",
+]);
+
 export interface WebhookHeaders {
   authAlgo: string;
   certUrl: string;
@@ -130,7 +139,11 @@ export class PayPalClient {
     });
     if (!response.ok) {
       const body = (await response.json().catch(() => ({}))) as { details?: Array<{ issue?: string }> };
-      if (body.details?.some((d) => d.issue === "ORDER_ALREADY_CAPTURED")) return {};
+      const issues = (body.details ?? []).map((d) => d.issue ?? "");
+      if (issues.includes("ORDER_ALREADY_CAPTURED")) return {};
+      // The payer's funding source refused the charge: nothing was taken, and the learner needs
+      // to try again, so report it as declined instead of leaving them waiting.
+      if (response.status === 422 && issues.some((issue) => CAPTURE_DECLINED_ISSUES.has(issue))) return { captureStatus: "DECLINED" };
       throw new Error(`PayPal capture failed (${response.status}).`);
     }
     const result = (await response.json()) as {
