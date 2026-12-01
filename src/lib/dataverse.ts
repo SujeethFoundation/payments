@@ -41,6 +41,16 @@ export interface Coupon {
   etag: string;
 }
 
+export type PaymentIssueReason = "amount-mismatch" | "unknown-course" | "no-metadata";
+
+// suj_paymentissue choice values.
+const ISSUE_REASON: Record<PaymentIssueReason, number> = {
+  "amount-mismatch": 100000000,
+  "unknown-course": 100000001,
+  "no-metadata": 100000002,
+};
+export const ISSUE_OPEN = 100000000;
+
 export interface Enrollment {
   id: string;
   accessStatus: number;
@@ -223,5 +233,47 @@ export class DataverseClient {
     if (!response.ok) throw new Error(`Enrollment create failed (${response.status}).`);
     const row = (await response.json()) as Record<string, any>;
     return { enrollmentId: cleanGuid(row.suj_onlinecourseenrollmentid), created: true, changed: true };
+  }
+
+  /**
+   * Records a verified PayPal capture whose enrollment was withheld, for an administrator to
+   * review. One row per capture: a redelivered webhook returns the row already written.
+   */
+  async recordPaymentIssue(input: {
+    reason: PaymentIssueReason;
+    orderId?: string;
+    captureId: string;
+    amountPaid?: number;
+    expectedAmount?: number;
+    contactId?: string;
+    courseId?: string;
+  }): Promise<{ issueId: string; created: boolean }> {
+    const existing = await this.getJson<{ value: Array<Record<string, any>> }>(
+      `suj_paymentissues?$select=suj_paymentissueid&$filter=${encodeURIComponent(`suj_paypal_capture_id eq ${odataString(input.captureId)}`)}&$top=1`,
+    );
+    if (existing.value[0]) return { issueId: cleanGuid(existing.value[0].suj_paymentissueid), created: false };
+
+    const row: Record<string, unknown> = {
+      suj_name: `${input.reason}: ${input.orderId ?? input.captureId}`.slice(0, 100),
+      suj_reason: ISSUE_REASON[input.reason],
+      suj_issue_status: ISSUE_OPEN,
+      suj_paypal_capture_id: input.captureId,
+      ...(input.orderId ? { suj_paypal_order_id: input.orderId } : {}),
+      ...(input.amountPaid !== undefined ? { suj_amount_paid: input.amountPaid } : {}),
+      ...(input.expectedAmount !== undefined ? { suj_expected_amount: input.expectedAmount } : {}),
+    };
+    const lookups: Record<string, unknown> = {
+      ...(input.contactId && isGuid(input.contactId) ? { [`${NAV.learner}@odata.bind`]: `/contacts(${cleanGuid(input.contactId)})` } : {}),
+      ...(input.courseId && isGuid(input.courseId) ? { [`${NAV.course}@odata.bind`]: `/suj_onlinecourses(${cleanGuid(input.courseId)})` } : {}),
+    };
+    const create = (body: Record<string, unknown>) =>
+      this.call("suj_paymentissues", { method: "POST", headers: { Prefer: "return=representation" }, body: JSON.stringify(body) });
+    let response = await create({ ...row, ...lookups });
+    // A lookup that cannot be bound (for example a course that does not exist) must not stop the
+    // issue from being recorded: write it without the lookups and keep the IDs out of the way.
+    if (response.status === 400 && Object.keys(lookups).length > 0) response = await create(row);
+    if (!response.ok) throw new Error(`Payment issue create failed (${response.status}).`);
+    const created = (await response.json()) as Record<string, any>;
+    return { issueId: cleanGuid(created.suj_paymentissueid), created: true };
   }
 }

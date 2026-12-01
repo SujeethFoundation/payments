@@ -64,6 +64,14 @@ Dev and Test charge exactly `$0.01` whenever money is owed. A $0 total is never 
 
 Request and response shapes the browser uses are documented in the website repo's `docs/course-player.md`.
 
+## Withheld payments (Payment Issue table)
+
+When the webhook verifies a capture but withholds the enrollment (`amount-mismatch`, `unknown-course`, or `no-metadata`), it writes one row to **Payment Issue** (`suj_paymentissue`) with the order and capture IDs, the amount paid and expected, the reason, and the learner and course when known. A redelivered event does not add a second row. Review the **Open** rows, refund or grant access by hand, then set the row to **Resolved**.
+
+- The Dataverse application user needs **Create** and **Read** on `suj_paymentissue` in every environment that takes payments.
+- Writing the row is best effort: if the table is missing or the write fails, the webhook still answers 200 and logs `Could not record the payment issue in Dataverse.`
+- Declined, denied and pending captures are logged only; no money moved, so they do not create a row.
+
 ## PayPal webhook setup
 
 In each PayPal app, add a webhook to `https://<function-app>/api/paypal/webhook` subscribed to **Payment capture completed**, and store its ID in `PAYMENTS_<ENV>_PAYPAL_WEBHOOK_ID`. The webhook has no origin, so the environment is whichever configured webhook ID verifies the signature.
