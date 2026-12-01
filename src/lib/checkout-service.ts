@@ -230,9 +230,15 @@ export async function handlePaymentStatus(
   if (typeof input.orderId !== "string" || !/^[A-Za-z0-9_-]{8,40}$/.test(input.orderId) || !isGuid(input.contactId)) {
     return fail(400, "orderId and contactId are required.");
   }
-  const order = await services.paypal.getOrder(input.orderId);
+  let order = await services.paypal.getOrder(input.orderId);
   const meta = decodeOrderMetadata(order.customId);
   if (!meta || cleanGuid(meta.contactId) !== cleanGuid(input.contactId)) return fail(404, "Order not found.");
+
+  // The learner approved on PayPal; capture the money now. The webhook then fulfils the purchase.
+  if (order.orderStatus === "APPROVED") {
+    const captured = await services.paypal.captureOrder(input.orderId);
+    order = { ...order, captureStatus: captured.captureStatus ?? (await services.paypal.getOrder(input.orderId)).captureStatus };
+  }
 
   const capture = order.captureStatus;
   let state: PaymentState = "waiting";
