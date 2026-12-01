@@ -175,12 +175,14 @@ export async function handleWebhook(
   const meta = decodeOrderMetadata(customId);
   if (!meta || !isGuid(meta.courseId) || !isGuid(meta.contactId)) {
     logger.error("Capture has no usable course metadata.", { environment: config.name, orderId });
+    await recordIssue(services, logger, { reason: "no-metadata", orderId, captureId, amountPaid: Number(resource.amount?.value ?? 0) }, config.name);
     return { status: 200, body: { ignored: "no-metadata" } };
   }
 
   const course = await services.dataverse.getCourse(meta.courseId);
   if (!course) {
     logger.error("Captured payment is for an unknown course.", { environment: config.name, orderId });
+    await recordIssue(services, logger, { reason: "unknown-course", orderId, captureId, amountPaid: Number(resource.amount?.value ?? 0), contactId: meta.contactId }, config.name);
     return { status: 200, body: { ignored: "unknown-course" } };
   }
 
@@ -205,6 +207,10 @@ export async function handleWebhook(
     logger.error("Captured amount is below the expected total; enrollment withheld for review.", {
       environment: config.name, orderId, captureId, paid: resource.amount?.value, expected: expected.total,
     });
+    await recordIssue(services, logger, {
+      reason: "amount-mismatch", orderId, captureId, amountPaid: Number(resource.amount?.value ?? 0), expectedAmount: expected.total,
+      contactId: meta.contactId, courseId: meta.courseId,
+    }, config.name);
     return { status: 200, body: { ignored: "amount-mismatch" } };
   }
 
@@ -218,6 +224,21 @@ export async function handleWebhook(
   if (granted.changed && couponId) await services.dataverse.redeemCoupon(couponId);
   logger.log("Purchase fulfilled.", { environment: config.name, orderId, enrollmentId: granted.enrollmentId, created: granted.created });
   return { status: 200, body: { fulfilled: true, enrollmentId: granted.enrollmentId } };
+}
+
+/** Leaves a trail in Dataverse for a payment whose enrollment was withheld. Never throws: the webhook must still answer. */
+async function recordIssue(
+  services: Services,
+  logger: Logger,
+  issue: Parameters<DataverseClient["recordPaymentIssue"]>[0],
+  environment: string,
+): Promise<void> {
+  try {
+    const saved = await services.dataverse.recordPaymentIssue(issue);
+    logger.log("Payment issue recorded.", { environment, reason: issue.reason, orderId: issue.orderId, issueId: saved.issueId, created: saved.created });
+  } catch (error) {
+    logger.error("Could not record the payment issue in Dataverse.", { environment, reason: issue.reason, orderId: issue.orderId, captureId: issue.captureId, message: (error as Error).message });
+  }
 }
 
 export type PaymentState = "completed" | "pending" | "declined" | "waiting";

@@ -18,8 +18,8 @@ function config(name: "dev" | "test" | "prod"): PaymentEnvironmentConfig {
   };
 }
 
-function fakes(opts: { price?: number; coupon?: Coupon; enrollment?: { id: string; accessStatus: number; orderId: string | null }; verify?: boolean } = {}) {
-  const calls: Record<string, any[]> = { grant: [], redeem: [], order: [] };
+function fakes(opts: { price?: number; coupon?: Coupon; enrollment?: { id: string; accessStatus: number; orderId: string | null }; verify?: boolean; issueFails?: boolean } = {}) {
+  const calls: Record<string, any[]> = { grant: [], redeem: [], order: [], issue: [] };
   const dataverse = {
     getCourse: async () => ({ id: COURSE, name: "Career Ascent", price: opts.price ?? 50, currency: "USD", active: true }),
     findCoupon: async () => opts.coupon,
@@ -27,6 +27,7 @@ function fakes(opts: { price?: number; coupon?: Coupon; enrollment?: { id: strin
     findEnrollment: async () => opts.enrollment,
     grantEnrollment: async (input: unknown) => { calls.grant.push(input); return { enrollmentId: "e1", created: true, changed: true }; },
     redeemCoupon: async (id: string) => { calls.redeem.push(id); },
+    recordPaymentIssue: async (issue: unknown) => { if (opts.issueFails) throw new Error("table missing"); calls.issue.push(issue); return { issueId: "i1", created: true }; },
   };
   const paypal = {
     createOrder: async (input: unknown) => { calls.order.push(input); return { orderId: "ORD1", approvalUrl: "https://www.paypal.com/x" }; },
@@ -124,6 +125,39 @@ test("webhook: underpayment withholds enrollment", async () => {
   assert.equal(r.body.ignored, "amount-mismatch"); assert.equal(calls.grant.length, 0);
 });
 
+test("webhook: a withheld payment leaves a Payment Issue row with its amounts", async () => {
+  const { services, calls } = fakes({ coupon: coupon() });
+  await handleWebhook(hdrs, event({ amount: { value: "1.00", currency_code: "USD" } }), [{ config: config("prod"), services }], logger);
+  assert.equal(calls.issue.length, 1);
+  assert.deepEqual(
+    [calls.issue[0].reason, calls.issue[0].orderId, calls.issue[0].captureId, calls.issue[0].amountPaid, calls.issue[0].expectedAmount, calls.issue[0].contactId, calls.issue[0].courseId],
+    ["amount-mismatch", "ORD1", "CAP1", 1, 40, CONTACT, COURSE],
+  );
+});
+
+test("webhook: no usable course data and an unknown course are also recorded", async () => {
+  const noMeta = fakes();
+  await handleWebhook(hdrs, event({ custom_id: "garbage" }), [{ config: config("prod"), services: noMeta.services }], logger);
+  assert.equal(noMeta.calls.issue[0].reason, "no-metadata"); assert.equal(noMeta.calls.grant.length, 0);
+
+  const unknown = fakes();
+  (unknown.services.dataverse as any).getCourse = async () => undefined;
+  await handleWebhook(hdrs, event(), [{ config: config("prod"), services: unknown.services }], logger);
+  assert.equal(unknown.calls.issue[0].reason, "unknown-course"); assert.equal(unknown.calls.issue[0].contactId, CONTACT);
+});
+
+test("webhook: failing to write the issue never fails the webhook", async () => {
+  const { services } = fakes({ coupon: coupon(), issueFails: true });
+  const r = await handleWebhook(hdrs, event({ amount: { value: "1.00", currency_code: "USD" } }), [{ config: config("prod"), services }], logger);
+  assert.equal(r.status, 200); assert.equal(r.body.ignored, "amount-mismatch");
+});
+
+test("webhook: a fulfilled payment records no issue", async () => {
+  const { services, calls } = fakes({ coupon: coupon() });
+  await handleWebhook(hdrs, event(), [{ config: config("prod"), services }], logger);
+  assert.equal(calls.issue.length, 0);
+});
+
 test("webhook: other event types are acknowledged and ignored", async () => {
   const { services, calls } = fakes();
   const r = await handleWebhook(hdrs, { event_type: "CHECKOUT.ORDER.APPROVED" }, [{ config: config("prod"), services }], logger);
@@ -159,6 +193,39 @@ function mockDataverse(rows: { byOrder?: any; existing?: any }) {
   }) as unknown as typeof fetch;
   return { client: new DataverseClient(config("prod").dataverse, fetcher), log };
 }
+
+function mockIssues(opts: { existing?: boolean; bindFails?: boolean }) {
+  const posts: any[] = [];
+  const fetcher = (async (url: string, init: any = {}) => {
+    if (url.includes("login.microsoftonline.com")) return Response.json({ access_token: "tok", expires_in: 3600 });
+    if ((init.method ?? "GET") === "GET") return Response.json({ value: opts.existing ? [{ suj_paymentissueid: "AAAAAAAA-0000-0000-0000-000000000001" }] : [] });
+    const body = JSON.parse(init.body); posts.push(body);
+    if (opts.bindFails && Object.keys(body).some((k) => k.includes("@odata.bind"))) return new Response("{}", { status: 400 });
+    return Response.json({ suj_paymentissueid: "NEW-ISSUE" }, { status: 201 });
+  }) as unknown as typeof fetch;
+  return { client: new DataverseClient(config("prod").dataverse, fetcher), posts };
+}
+const issueInput = { reason: "amount-mismatch" as const, orderId: "ORD1", captureId: "CAP1", amountPaid: 1, expectedAmount: 40, contactId: CONTACT, courseId: COURSE };
+
+test("dataverse: a payment issue is written once per capture, open, with the right choice values", async () => {
+  const { client, posts } = mockIssues({});
+  const r = await client.recordPaymentIssue(issueInput);
+  assert.equal(r.created, true);
+  assert.equal(posts[0].suj_reason, 100000000); assert.equal(posts[0].suj_issue_status, 100000000);
+  assert.equal(posts[0].suj_amount_paid, 1); assert.equal(posts[0].suj_expected_amount, 40);
+  assert.equal(posts[0]["suj_Learner@odata.bind"], `/contacts(${CONTACT})`);
+
+  const again = mockIssues({ existing: true });
+  const dup = await again.client.recordPaymentIssue(issueInput);
+  assert.equal(dup.created, false); assert.equal(again.posts.length, 0);
+});
+
+test("dataverse: if a lookup cannot be bound the issue is still recorded without it", async () => {
+  const { client, posts } = mockIssues({ bindFails: true });
+  const r = await client.recordPaymentIssue(issueInput);
+  assert.equal(r.created, true); assert.equal(posts.length, 2);
+  assert.equal(Object.keys(posts[1]).some((k) => k.includes("@odata.bind")), false);
+});
 
 test("dataverse: redelivered webhook for the same order changes nothing", async () => {
   const { client, log } = mockDataverse({ byOrder: { suj_onlinecourseenrollmentid: "e9", suj_access_status: 100000000, suj_paypal_order_id: "ORD1" } });
