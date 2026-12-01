@@ -1,3 +1,4 @@
+import { PayPalClient } from "../src/lib/paypal";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PaymentEnvironmentConfig } from "../src/config/payments-environment";
@@ -204,6 +205,38 @@ test("an approved order is captured when the learner returns", async () => {
   const r = await handlePaymentStatus({ orderId: "ORDER-12345", contactId: CONTACT }, services);
   assert.equal(captured, 1);
   assert.deepEqual(r.body, { state: "completed" });
+});
+
+function captureClient(status: number, body: unknown) {
+  const fetcher = (async (url: string) => {
+    if (String(url).endsWith("/v1/oauth2/token")) return new Response(JSON.stringify({ access_token: "t", expires_in: 3600 }), { status: 200 });
+    return new Response(JSON.stringify(body), { status });
+  }) as never;
+  return new PayPalClient({ clientId: "id", clientSecret: "secret", baseUrl: "https://paypal.test" }, fetcher);
+}
+
+test("capture: a refused funding source is reported as declined", async () => {
+  const client = captureClient(422, { details: [{ issue: "INSTRUMENT_DECLINED" }] });
+  assert.deepEqual(await client.captureOrder("ORDER-12345"), { captureStatus: "DECLINED" });
+});
+
+test("capture: an already captured order is not an error", async () => {
+  const client = captureClient(422, { details: [{ issue: "ORDER_ALREADY_CAPTURED" }] });
+  assert.deepEqual(await client.captureOrder("ORDER-12345"), {});
+});
+
+test("capture: other PayPal failures still throw so the learner keeps waiting and it is logged", async () => {
+  await assert.rejects(captureClient(500, {}).captureOrder("ORDER-12345"), /capture failed/);
+  await assert.rejects(captureClient(422, { details: [{ issue: "ORDER_NOT_APPROVED" }] }).captureOrder("ORDER-12345"), /capture failed/);
+});
+
+test("status: a declined capture is told to the learner", async () => {
+  const services = { paypal: {
+    getOrder: async () => ({ customId: `${COURSE}|${CONTACT}|`, orderStatus: "APPROVED" }),
+    captureOrder: async () => ({ captureStatus: "DECLINED" }),
+  } } as unknown as Services;
+  const r = await handlePaymentStatus({ orderId: "ORDER-12345", contactId: CONTACT }, services);
+  assert.deepEqual(r.body, { state: "declined" });
 });
 
 test("status: maps PayPal capture states for the order's own learner", async () => {
